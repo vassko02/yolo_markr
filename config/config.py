@@ -4,6 +4,43 @@ DRAW_MODE_RECT = "rectangle"
 DRAW_MODE_POLY = "polygon"
 MODE_BATCH_DEL = "batch_delete"
 
+DEFAULT_CLASSES = ("person", "car", "chair", "dog", "bottle")
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp")
+# Pillow decoders allowed to run; a renamed EPS / PSD / other exotic file must not be opened.
+# Keep in sync with IMAGE_EXTS.
+IMAGE_FORMATS = ("JPEG", "PNG", "BMP")
+
+UNDO_LIMIT = 50
+
+# Canvas interaction
+HANDLE_RADIUS = 8          # hit-test radius (canvas px) of a rectangle corner handle
+HANDLE_DRAW_HALF_SIZE = 4  # half side (canvas px) of the drawn handle square
+ZOOM_MIN = 0.2
+ZOOM_MAX = 15.0
+ZOOM_IN_FACTOR = 1.15
+ZOOM_OUT_FACTOR = 0.85
+FALLBACK_CANVAS_SIZE = (800, 600)  # used before the canvas has been laid out
+
+# Annotation editing
+PASTE_SHIFT_RATIO = 0.1  # pasted rectangles are shifted by this fraction of their size
+PASTE_SHIFT_PX = 5.0     # pasted polygons are shifted by this many image pixels
+MIN_RECT_SIDE_PX = 2     # smaller drags are ignored (image pixels)
+MIN_BATCH_DELETE_SIDE_PX = 5
+MIN_POLYGON_POINTS = 3
+POLYGON_DEDUPE_DISTANCE_PX = 3  # canvas px; closer consecutive vertices count as duplicates
+
+# Debounce delays (ms)
+SEARCH_DEBOUNCE_MS = 200
+TXT_SAVE_DEBOUNCE_MS = 500
+RESIZE_DEBOUNCE_MS = 100
+
+# Augmentation / dataset export
+JPEG_QUALITY = 95
+AUG_MULTIPLIER_MIN = 1
+AUG_MULTIPLIER_MAX = 20
+
+ANNOTATION_OUTLINE = "#FFC107"  # outline of unselected shapes in every theme
+
 COLOR_PALETTE = [
     "#FF0000", "#00FF00", "#0000FF", "#FFFF00", 
     "#FF00FF", "#00FFFF", "#FFA500", "#800080"

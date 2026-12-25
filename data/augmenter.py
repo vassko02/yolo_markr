@@ -1,219 +1,208 @@
-"""Module for handling advanced pipeline data augmentation with nested label structures and original file inclusion.
+"""Image + label augmentation (color changes, flips, orthogonal rotations).
 
-This module contains tools to apply randomized or deterministic geometric and color space 
-augmentations to images and their corresponding normalized label structures (e.g., bounding boxes or polygons).
-
-Classes:
-    DataAugmenter: Handles randomized image enhancements, nested coordinate transformations, and baseline dataset replication.
+Outputs go to `<output_dir>/augmented_images/` and `<output_dir>/augmented_images/labels/`; the
+original image and label are copied there as well. Labels are normalized YOLO values.
 """
 
 import os
 import random
-import shutil
+
 from PIL import Image, ImageEnhance
 
+from config.config import IMAGE_FORMATS, JPEG_QUALITY
+from data.fs_utils import atomic_copy, atomic_write_text, atomic_write_with
+from data.storage_manager import RECT_COORD_COUNT, format_label_line, parse_label_text
+
+MAX_ATTEMPTS_PER_VARIANT = 10
+ROTATION_ANGLES = (90, 180, 270)
+_JPEG_EXTS = (".jpg", ".jpeg")
+
+
+def _coin():
+    return random.choice([True, False])
+
+
+def _is_rect(coords):
+    return len(coords) == RECT_COORD_COUNT
+
+
+def _flip_horizontal_coords(coords):
+    for i in range(0, 1 if _is_rect(coords) else len(coords), 2):
+        coords[i] = 1.0 - coords[i]
+
+
+def _flip_vertical_coords(coords):
+    for i in range(1, 2 if _is_rect(coords) else len(coords), 2):
+        coords[i] = 1.0 - coords[i]
+
+
+def _rotate_coords(coords, angle):
+    """Rotates normalized label coordinates the way PIL's ROTATE_90/180/270 (counter-clockwise) turn the image."""
+    if _is_rect(coords):
+        x, y, w, h = coords
+        if angle == 90:
+            coords[:] = [y, 1.0 - x, h, w]
+        elif angle == 180:
+            coords[:] = [1.0 - x, 1.0 - y, w, h]
+        else:
+            coords[:] = [1.0 - y, x, h, w]
+        return
+    for i in range(0, len(coords), 2):
+        x, y = coords[i], coords[i + 1]
+        if angle == 90:
+            coords[i], coords[i + 1] = y, 1.0 - x
+        elif angle == 180:
+            coords[i], coords[i + 1] = 1.0 - x, 1.0 - y
+        else:
+            coords[i], coords[i + 1] = 1.0 - y, x
+
+
+_PIL_ROTATIONS = {90: Image.ROTATE_90, 180: Image.ROTATE_180, 270: Image.ROTATE_270}
+
+
+def _apply_color(img, options):
+    """Random brightness / contrast change; returns (image, changed)."""
+    changed = False
+    for key, enhancer in (("bright_var", ImageEnhance.Brightness), ("contrast_var", ImageEnhance.Contrast)):
+        variance = options.get(key, 0.0)
+        if variance > 0.0 and _coin():
+            img = enhancer(img).enhance(random.uniform(1.0 - variance, 1.0 + variance))
+            changed = True
+    return img, changed
+
+
+def _apply_geometry(img, annotations, options, augment_labels):
+    """Random flips and orthogonal rotation; labels follow only when augment_labels is set."""
+    changed = False
+    if options.get("flip_horizontal", False) and _coin():
+        img = img.transpose(Image.FLIP_LEFT_RIGHT)
+        if augment_labels:
+            for _, coords in annotations:
+                _flip_horizontal_coords(coords)
+        changed = True
+    if options.get("flip_vertical", False) and _coin():
+        img = img.transpose(Image.FLIP_TOP_BOTTOM)
+        if augment_labels:
+            for _, coords in annotations:
+                _flip_vertical_coords(coords)
+        changed = True
+    if options.get("rotate_orthogonal", False) and _coin():
+        angle = random.choice(list(ROTATION_ANGLES))
+        img = img.transpose(_PIL_ROTATIONS[angle])
+        if augment_labels:
+            for _, coords in annotations:
+                _rotate_coords(coords, angle)
+        changed = True
+    return img, changed
+
+
+def _make_variant(source, orig_annotations, options, augment_labels):
+    """Produces one augmented (image, annotations) pair, or None if nothing was applied."""
+    for _ in range(MAX_ATTEMPTS_PER_VARIANT):
+        annotations = [(cid, list(coords)) for cid, coords in orig_annotations]
+        img, color_changed = _apply_color(source, options)
+        img, geometry_changed = _apply_geometry(img, annotations, options, augment_labels)
+        if color_changed or geometry_changed:
+            return img, annotations
+    return None
+
+
+def _validate_multiplier(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("The augmentation multiplier must be a positive integer.")
+    return value
+
+
+def _save_image(img, path):
+    """Saves atomically; the format is named explicitly because the temp file has no image extension."""
+    ext = os.path.splitext(path)[1].lower()
+    image_format = Image.registered_extensions().get(ext)
+    if image_format is None:
+        raise ValueError(f"Unsupported image extension '{ext}'.")
+    options = {"quality": JPEG_QUALITY} if ext in _JPEG_EXTS else {}
+    atomic_write_with(path, lambda temp_path: img.save(temp_path, format=image_format, **options))
+
+
+def _read_annotations(label_path):
+    """Parsed (class_id, coords) records of a label file; lines that cannot be parsed are skipped."""
+    with open(label_path, "r", encoding="utf-8-sig", errors="surrogateescape") as handle:
+        return parse_label_text(handle.read())[0]
+
+
+def _copy_originals(image_path, label_path, out_img_dir, out_lbl_dir):
+    """Puts the untouched image and label into the output folders (existing copies are kept)."""
+    dest_img = os.path.join(out_img_dir, os.path.basename(image_path))
+    if not os.path.exists(dest_img):
+        atomic_copy(image_path, dest_img)
+    base_name = os.path.splitext(os.path.basename(image_path))[0]
+    dest_lbl = os.path.join(out_lbl_dir, f"{base_name}.txt")
+    if label_path and os.path.exists(label_path) and not os.path.exists(dest_lbl):
+        atomic_copy(label_path, dest_lbl)
+
+
+def _any_augmentation_enabled(options):
+    return bool(options.get("bright_var", 0.0) > 0.0 or options.get("contrast_var", 0.0) > 0.0
+                or options.get("flip_horizontal", False) or options.get("flip_vertical", False)
+                or options.get("rotate_orthogonal", False))
+
+
+def _write_variant(img, annotations, source_label, paths, augment_labels):
+    """Saves one augmented image and its label file; paths = (image_path, label_path)."""
+    image_path, label_path = paths
+    _save_image(img, image_path)
+    if augment_labels and annotations:
+        lines = [format_label_line(cid, coords) for cid, coords in annotations]
+        atomic_write_text(label_path, "\n".join(lines) + "\n")
+    elif not augment_labels and source_label:
+        atomic_copy(source_label, label_path)
+
+
 class DataAugmenter:
-    """Handles randomized image enhancements, nested coordinate transformations, and baseline dataset replication.
-    
-    Attributes:
-        No instance attributes. Contains static processing methods.
-        
-    Methods:
-        augment_dataset: Core pipeline to multiply, transform, and structure image and label datasets.
-    """
+    """Creates randomized image variants together with matching label files."""
 
     @staticmethod
     def augment_dataset(image_path, label_path, output_dir, options):
-        """Applies multiples and combinations of augmentations including color adjustments, flips, and rotations.
-
-        Saves labels nested INSIDE the augmented images directory,
-        and includes the original baseline image and label in the output.
+        """Writes `multiplier` augmented variants of one image (plus a copy of the original).
 
         Parameters:
-            image_path (str): File system path to the source image.
-            label_path (str): File system path to the source label file.
-            output_dir (str): Base destination directory for generated outputs.
-            options (dict): Configuration mapping containing multiplier, bright_var, contrast_var,
-                            flip_horizontal, flip_vertical, rotate_orthogonal, and labels_too keys.
+            image_path (str): source image.
+            label_path (str or None): source label file (may be missing).
+            output_dir (str): folder that receives `augmented_images/`.
+            options (dict): multiplier, bright_var, contrast_var, flip_horizontal, flip_vertical,
+                            rotate_orthogonal, labels_too.
 
         Returns:
-            int: Total count of mutated variation files successfully generated and committed to disk.
+            int: number of augmented variants written.
+
+        Raises:
+            ValueError: the multiplier is not a positive integer.
         """
         if not os.path.exists(image_path):
             return 0
+        multiplier = _validate_multiplier(options.get("multiplier", 1))
 
         out_img_dir = os.path.join(output_dir, "augmented_images")
         out_lbl_dir = os.path.join(out_img_dir, "labels")
-        
-        os.makedirs(out_img_dir, exist_ok=True)
         os.makedirs(out_lbl_dir, exist_ok=True)
-
-        img_name = os.path.basename(image_path)
-        base_name = os.path.splitext(img_name)[0]
-        ext = os.path.splitext(image_path)[1]
-        lbl_name = f"{base_name}.txt"
-
-        dest_orig_img = os.path.join(out_img_dir, img_name)
-        if not os.path.exists(dest_orig_img):
-            shutil.copy(image_path, dest_orig_img)
-            
-        if label_path and os.path.exists(label_path):
-            dest_orig_lbl = os.path.join(out_lbl_dir, lbl_name)
-            if not os.path.exists(dest_orig_lbl):
-                shutil.copy(label_path, dest_orig_lbl)
-
-        orig_annotations = []
-        augment_labels = options.get("labels_too", True)
-        
-        if augment_labels and label_path and os.path.exists(label_path):
-            with open(label_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    parts = line.strip().split()
-                    if parts:
-                        orig_annotations.append((int(parts[0]), [float(x) for x in parts[1:]]))
-
-        multiplier = options.get("multiplier", 1)
-        generated_count = 0
-
-        has_bright = options.get("bright_var", 0.0) > 0.0
-        has_contrast = options.get("contrast_var", 0.0) > 0.0
-        has_flip_h = options.get("flip_horizontal", False)
-        has_flip_v = options.get("flip_vertical", False)
-        has_rotate = options.get("rotate_orthogonal", False)
-        
-        any_augmentation_enabled = has_bright or has_contrast or has_flip_h or has_flip_v or has_rotate
-
-        if not any_augmentation_enabled:
+        _copy_originals(image_path, label_path, out_img_dir, out_lbl_dir)
+        if not _any_augmentation_enabled(options):
             return 0
 
+        has_label = bool(label_path) and os.path.exists(label_path)
+        augment_labels = options.get("labels_too", True)
+        orig_annotations = _read_annotations(label_path) if augment_labels and has_label else []
+        with Image.open(image_path, formats=IMAGE_FORMATS) as opened:
+            source = opened.copy()
+
+        base_name, ext = os.path.splitext(os.path.basename(image_path))
+        generated = 0
         for idx in range(multiplier):
-            modified = False
-            max_attempts = 10
-            attempt = 0
-            
-            while not modified and attempt < max_attempts:
-                attempt += 1
-                img = Image.open(image_path)
-                current_w, current_h = img.size
-                annotations = [(cid, list(coords)) for cid, coords in orig_annotations]
-
-                b_var = options.get("bright_var", 0.0)
-                if b_var > 0.0 and random.choice([True, False]):
-                    factor = random.uniform(1.0 - b_var, 1.0 + b_var)
-                    img = ImageEnhance.Brightness(img).enhance(factor)
-                    modified = True
-
-                c_var = options.get("contrast_var", 0.0)
-                if c_var > 0.0 and random.choice([True, False]):
-                    factor = random.uniform(1.0 - c_var, 1.0 + c_var)
-                    img = ImageEnhance.Contrast(img).enhance(factor)
-                    modified = True
-
-                if options.get("flip_horizontal", False) and random.choice([True, False]):
-                    img = img.transpose(Image.FLIP_LEFT_RIGHT)
-                    if augment_labels:
-                        for ann in annotations:
-                            coords = ann[1]
-                            if len(coords) == 4:
-                                coords[0] = 1.0 - coords[0]
-                            else:
-                                for i in range(0, len(coords), 2):
-                                    coords[i] = 1.0 - coords[i]
-                    modified = True
-
-                if options.get("flip_vertical", False) and random.choice([True, False]):
-                    img = img.transpose(Image.FLIP_TOP_BOTTOM)
-                    if augment_labels:
-                        for ann in annotations:
-                            coords = ann[1]
-                            if len(coords) == 4:
-                                coords[1] = 1.0 - coords[1]
-                            else:
-                                for i in range(1, len(coords), 2):
-                                    coords[i] = 1.0 - coords[i]
-                    modified = True
-
-                # 5. Random Orthogonal Rotation (90, 180, 270 degrees)
-                if options.get("rotate_orthogonal", False) and random.choice([True, False]):
-                    angle = random.choice([90, 180, 270])
-                    w_orig, h_orig = img.size  # A kép aktuális szélessége és magassága a forgatás ELŐTT
-
-                    if angle == 90:
-                        img = img.transpose(Image.ROTATE_90)
-                        if augment_labels:
-                            for ann in annotations:
-                                coords = ann[1]
-                                if len(coords) == 4:
-                                    x, y, w, h = coords
-                                    # Helyes normalizált YOLO 90 fokos forgatás (PIL ROTATE_90-hez igazítva)
-                                    coords[0] = y
-                                    coords[1] = 1.0 - x
-                                    coords[2] = h * (h_orig / w_orig)
-                                    coords[3] = w * (w_orig / h_orig)
-                                else:
-                                    # Poligon / OBB koordináták helyes forgatása (óra járásával ellentétesen)
-                                    num_points = len(coords) // 2
-                                    for i in range(num_points):
-                                        x_old = coords[2*i]
-                                        y_old = coords[2*i + 1]
-                                        coords[2*i] = y_old
-                                        coords[2*i + 1] = 1.0 - x_old
-                        modified = True
-                        
-                    elif angle == 180:
-                        img = img.transpose(Image.ROTATE_180)
-                        if augment_labels:
-                            for ann in annotations:
-                                coords = ann[1]
-                                if len(coords) == 4:
-                                    coords[0] = 1.0 - coords[0]
-                                    coords[1] = 1.0 - coords[1]
-                                    # A szélesség és magasság nem változik, mert a tengelyek nem cserélődtek fel
-                                else:
-                                    for i in range(0, len(coords), 2):
-                                        coords[i] = 1.0 - coords[i]
-                                        coords[i+1] = 1.0 - coords[i+1]
-                        modified = True
-                        
-                    elif angle == 270:
-                        img = img.transpose(Image.ROTATE_270)
-                        if augment_labels:
-                            for ann in annotations:
-                                coords = ann[1]
-                                if len(coords) == 4:
-                                    x, y, w, h = coords
-                                    # Helyes normalizált YOLO 270 fokos forgatás (PIL ROTATE_270-hez igazítva)
-                                    coords[0] = 1.0 - y
-                                    coords[1] = x
-                                    coords[2] = h * (h_orig / w_orig)
-                                    coords[3] = w * (w_orig / h_orig)
-                                else:
-                                    # Poligon / OBB koordináták helyes forgatása (óra járásával megegyezően)
-                                    num_points = len(coords) // 2
-                                    for i in range(num_points):
-                                        x_old = coords[2*i]
-                                        y_old = coords[2*i + 1]
-                                        coords[2*i] = 1.0 - y_old
-                                        coords[2*i + 1] = x_old
-                        modified = True
-            if not modified:
+            variant = _make_variant(source, orig_annotations, options, augment_labels)
+            if variant is None:
                 continue
-
             suffix = f"_aug_{idx + 1}"
-            aug_img_name = f"{base_name}{suffix}{ext}"
-            aug_lbl_name = f"{base_name}{suffix}.txt"
-
-            img.save(os.path.join(out_img_dir, aug_img_name))
-            aug_lbl_path = os.path.join(out_lbl_dir, aug_lbl_name)
-
-            if augment_labels and annotations:
-                with open(aug_lbl_path, "w", encoding="utf-8") as f:
-                    for cid, coords in annotations:
-                        coord_str = " ".join(f"{c:.6f}" for c in coords)
-                        f.write(f"{cid} {coord_str}\n")
-            elif not augment_labels and label_path and os.path.exists(label_path):
-                shutil.copy(label_path, aug_lbl_path)
-
-            generated_count += 1
-
-        return generated_count
+            paths = (os.path.join(out_img_dir, f"{base_name}{suffix}{ext}"),
+                     os.path.join(out_lbl_dir, f"{base_name}{suffix}.txt"))
+            _write_variant(*variant, label_path if has_label else None, paths, augment_labels)
+            generated += 1
+        return generated
